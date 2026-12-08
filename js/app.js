@@ -1,0 +1,544 @@
+(function () {
+  'use strict';
+
+  // ---------- Pomocné ----------
+  const $app = document.getElementById('app');
+  function h(tag, attrs, ...kids) {
+    const el = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (v == null || v === false) continue;
+      if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+      else if (k === 'html') el.innerHTML = v;
+      else if (k === 'class') el.className = v;
+      else el.setAttribute(k, v === true ? '' : v);
+    }
+    for (const c of kids.flat()) if (c != null && c !== false) el.append(c.nodeType ? c : document.createTextNode(c));
+    return el;
+  }
+  const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const pad = n => String(n).padStart(2, '0');
+  const dayStr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  const today = () => dayStr(new Date());
+  const addDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return dayStr(d); };
+  const fold = s => String(s).toLowerCase().normalize('NFC').replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue')
+    .replace(/ß/g, 'ss').replace(/[.!?,;:…„“"]+/g, '').replace(/\s+/g, ' ').trim();
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // ---------- Obsah ----------
+  const TRACKS = {
+    de: { title: 'Nemčina', icon: '🇩🇪', lessons: window.DE_LESSONS },
+    sql: { title: 'SQL', icon: '🗄️', lessons: window.SQL_LESSONS },
+  };
+  const ITEMS = {}, LESSON_OF = {};
+  for (const [tk, t] of Object.entries(TRACKS)) for (const l of t.lessons) { l.track = tk; for (const it of l.items) { ITEMS[it.id] = it; LESSON_OF[it.id] = l; } }
+
+  // ---------- Stav a opakovanie (Leitner) ----------
+  const LS = 'learnapp.v1';
+  const INTERVALS = [0, 1, 3, 7, 14, 30, 60];
+  const MASTERED = 4;
+  let S = load();
+  function load() {
+    try { const s = JSON.parse(localStorage.getItem(LS)); if (s && s.items) return s; } catch (e) { /* prázdny stav */ }
+    return { v: 1, items: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: 0 };
+  }
+  let pushTimer = null, syncStatus = '';
+  function save() {
+    S.updated = Date.now();
+    localStorage.setItem(LS, JSON.stringify(S));
+    if (Sync.enabled()) {
+      clearTimeout(pushTimer);
+      pushTimer = setTimeout(() => doSync(), 4000);
+    }
+  }
+  async function doSync(rerender) {
+    if (!Sync.enabled()) return;
+    clearTimeout(pushTimer);
+    try {
+      syncStatus = 'Synchronizujem…';
+      S = await Sync.sync(S);
+      localStorage.setItem(LS, JSON.stringify(S));
+      syncStatus = 'Synchronizované ' + new Date().toLocaleTimeString('sk', { hour: '2-digit', minute: '2-digit' });
+    } catch (e) { syncStatus = 'Chyba synchronizácie: ' + e.message; }
+    if (rerender) rerender();
+  }
+
+  function record(id, grade) { // grade: good | hard | fail
+    const it = S.items[id] || { b: 0, due: today(), ok: 0, ko: 0 };
+    if (grade === 'good') { it.b = Math.min(it.b + 1, INTERVALS.length - 1); it.ok++; }
+    else if (grade === 'hard') { it.b = Math.max(1, it.b); it.ok++; }
+    else { it.b = 0; it.ko++; }
+    it.due = addDays(grade === 'hard' ? 1 : INTERVALS[it.b]);
+    it.t = Date.now();
+    S.items[id] = it;
+    const xp = { good: 10, hard: 5, fail: 1 }[grade];
+    S.xp += xp;
+    const d = today();
+    S.days[d] = (S.days[d] || 0) + xp;
+    if (S.lastDay !== d) { S.streak = S.lastDay === addDays(-1) ? S.streak + 1 : 1; S.lastDay = d; }
+    save();
+    return xp;
+  }
+  const isDue = id => S.items[id] && S.items[id].due <= today();
+  const lessonStats = l => {
+    let m = 0, due = 0, seen = 0;
+    for (const it of l.items) { const r = S.items[it.id]; if (r) { seen++; if (r.b >= MASTERED) m++; if (r.due <= today()) due++; } }
+    return { m, due, seen, total: l.items.length };
+  };
+
+  function buildSession(ids, size) {
+    const due = shuffle(ids.filter(isDue)).sort((a, b) => S.items[a].due.localeCompare(S.items[b].due));
+    const fresh = ids.filter(id => !S.items[id]);
+    const rest = shuffle(ids.filter(id => S.items[id] && !isDue(id))).sort((a, b) => S.items[a].b - S.items[b].b);
+    const pick = [...due, ...fresh, ...rest].slice(0, size);
+    return shuffle(pick);
+  }
+  function dailyIds(track) {
+    const tracks = track === 'mix' ? ['de', 'sql'] : [track];
+    const ids = [];
+    for (const t of tracks) {
+      const lessons = TRACKS[t].lessons;
+      ids.push(...lessons.flatMap(l => l.items.map(i => i.id)).filter(isDue));
+      // nové položky z prvých nedokončených lekcií
+      const fresh = lessons.flatMap(l => l.items.filter(i => !S.items[i.id]).map(i => i.id));
+      ids.push(...fresh.slice(0, track === 'mix' ? 4 : 8));
+    }
+    return ids;
+  }
+
+  // ---------- Obrazovky ----------
+  let tab = localStorage.getItem('learnapp.tab') || 'de';
+  let cleanup = null;
+  function mount(el) { if (cleanup) { cleanup(); cleanup = null; } $app.replaceChildren(el); window.scrollTo(0, 0); }
+
+  function header(extra) {
+    return h('header', { class: 'top' },
+      h('div', { class: 'brand' }, h('span', { class: 'logo' }, 'L'), 'LearnLab'),
+      h('div', { class: 'stats' },
+        h('span', { class: 'pill', title: 'Séria dní' }, '🔥 ', String(S.lastDay === today() || S.lastDay === addDays(-1) ? S.streak : 0)),
+        h('span', { class: 'pill', title: 'XP dnes / spolu' }, '⚡ ', `${S.days[today()] || 0} / ${S.xp}`),
+        extra));
+  }
+
+  function home() {
+    const t = TRACKS[tab];
+    const dueAll = id => Object.keys(ITEMS).filter(i => i.startsWith(id) && isDue(i)).length;
+    const dueDe = dueAll('de-'), dueSql = dueAll('sql-');
+    const view = h('div', { class: 'screen' },
+      header(h('button', { class: 'icon-btn', title: 'Nastavenia', onclick: settings }, '⚙️')),
+      h('section', { class: 'card hero' },
+        h('h2', {}, 'Dnešný tréning'),
+        h('p', { class: 'muted' }, dueDe + dueSql ? `Na zopakovanie čaká ${dueDe + dueSql} položiek.` : 'Všetko zopakované – pridáme nové učivo.'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn primary', onclick: () => startSession(dailyIds('de'), 'Nemčina – denný tréning', 12) }, '🇩🇪 Nemčina', dueDe ? h('span', { class: 'badge' }, dueDe) : null),
+          h('button', { class: 'btn primary', onclick: () => startSession(dailyIds('sql'), 'SQL – denný tréning', 8) }, '🗄️ SQL', dueSql ? h('span', { class: 'badge' }, dueSql) : null),
+          h('button', { class: 'btn', onclick: () => startSession(dailyIds('mix'), 'Mix', 12) }, '🔀 Mix'))),
+      h('nav', { class: 'tabs' }, ...Object.entries(TRACKS).map(([k, v]) =>
+        h('button', { class: 'tab' + (k === tab ? ' active' : ''), onclick: () => { tab = k; localStorage.setItem('learnapp.tab', k); home(); } }, v.icon + ' ' + v.title))),
+      h('ul', { class: 'lessons' }, ...t.lessons.map(l => {
+        const st = lessonStats(l);
+        const pct = Math.round(st.m / st.total * 100);
+        return h('li', {},
+          h('button', { class: 'lesson', onclick: () => startSession(l.items.map(i => i.id), l.title, 10, l) },
+            h('span', { class: 'licon' }, l.icon),
+            h('span', { class: 'lbody' },
+              h('span', { class: 'ltitle' }, l.title),
+              h('span', { class: 'bar' }, h('span', { style: `width:${pct}%` })),
+              h('span', { class: 'lmeta' }, `${st.m}/${st.total} zvládnuté` + (st.seen < st.total ? ` · ${st.total - st.seen} nových` : ''))),
+            st.due ? h('span', { class: 'badge' }, st.due) : h('span', { class: 'chev' }, '›')));
+      })),
+      tab === 'sql' ? h('button', { class: 'btn ghost wide', onclick: sandbox }, '🧪 Voľné SQL pieskovisko') : null,
+      h('p', { class: 'foot muted' }, Sync.enabled() ? (syncStatus || 'Synchronizácia zapnutá') : 'Pokrok sa ukladá v tomto zariadení. Synchronizáciu zapneš v ⚙️.'));
+    mount(view);
+  }
+
+  // ---------- Session ----------
+  function startSession(ids, title, size, lesson) {
+    const order = buildSession([...new Set(ids)], size);
+    if (!order.length) { alert('Žiadne položky.'); return; }
+    const queue = order.map(id => ({ id, retry: false }));
+    const res = { good: 0, hard: 0, fail: 0, xp: 0, total: order.length };
+    let pos = 0, done = 0;
+
+    const progress = h('div', { class: 'bar big' }, h('span', { style: 'width:0%' }));
+    const body = h('main', { class: 'ex' });
+    const footer = h('footer', { class: 'actions' });
+    const view = h('div', { class: 'screen session' },
+      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', title: 'Ukončiť', onclick: () => { if (done === 0 || confirm('Ukončiť cvičenie?')) home(); } }, '✕'), progress),
+      body, footer);
+    mount(view);
+
+    let keyHandler = null;
+    const onKey = e => keyHandler && keyHandler(e);
+    document.addEventListener('keydown', onKey);
+    cleanup = () => document.removeEventListener('keydown', onKey);
+
+    function next() {
+      progress.firstChild.style.width = Math.round(done / res.total * 100) + '%';
+      if (pos >= queue.length) return finish();
+      const q = queue[pos++];
+      const ex = ITEMS[q.id];
+      const L = LESSON_OF[q.id];
+      body.replaceChildren();
+      footer.replaceChildren();
+      keyHandler = null;
+      if (!q.retry && L.tip && (!S.items[q.id]) && (lesson ? pos === 1 : true)) body.append(h('div', { class: 'tip' }, '💡 ', L.tip));
+      if (!lesson) body.append(h('div', { class: 'ctx muted' }, L.icon + ' ' + L.title));
+      if (q.retry) body.append(h('div', { class: 'ctx retry' }, '↻ Opakovanie'));
+      const r = RENDER[ex.type](ex, grade => feedback(q, ex, grade));
+      body.append(r.el);
+      if (r.check) {
+        const btn = h('button', { class: 'btn primary wide', onclick: () => r.check() }, 'Skontrolovať');
+        footer.append(btn);
+        keyHandler = e => { if (e.key === 'Enter' && !e.shiftKey && !(e.target.tagName === 'TEXTAREA' && !e.ctrlKey && !e.metaKey)) { e.preventDefault(); r.check(); } };
+      }
+      if (r.keys) { const k = keyHandler; keyHandler = e => { r.keys(e); k && k(e); }; }
+      if (r.focus) setTimeout(r.focus, 30);
+    }
+
+    function feedback(q, ex, out) { // out: {grade, correct?: html, note?: html}
+      if (!q.retry) {
+        res[out.grade]++; res.xp += record(q.id, out.grade); done++;
+        if (out.grade === 'fail') queue.splice(Math.min(pos + 2, queue.length), 0, { id: q.id, retry: true });
+      } else if (out.grade !== 'fail') { /* opakovanie zvládnuté */ } else {
+        queue.push({ id: q.id, retry: true });
+      }
+      progress.firstChild.style.width = Math.round(done / res.total * 100) + '%';
+      const ok = out.grade !== 'fail';
+      const msgs = { good: ['Výborne!', 'Správne!', 'Super!', 'Presne tak!'], hard: ['Správne, s pomocou.'], fail: ['Nie celkom.'] }[out.grade];
+      footer.replaceChildren(
+        h('div', { class: 'fb ' + (ok ? 'ok' : 'bad') },
+          h('div', { class: 'fbtitle' }, (ok ? '✓ ' : '✗ ') + msgs[Math.floor(Math.random() * msgs.length)]),
+          out.correct ? h('div', { class: 'fbline', html: 'Správne: ' + out.correct }) : null,
+          ex.explain ? h('div', { class: 'fbline muted', html: ex.explain }) : null,
+          out.note ? h('div', { class: 'fbline', html: out.note }) : null,
+          h('button', { class: 'btn wide ' + (ok ? 'success' : 'danger'), onclick: next }, 'Pokračovať')));
+      keyHandler = e => { if (e.key === 'Enter') { e.preventDefault(); next(); } };
+      footer.querySelector('button').focus({ preventScroll: true });
+      footer.scrollIntoView({ block: 'end', behavior: 'smooth' });
+    }
+
+    function finish() {
+      keyHandler = null;
+      const pct = Math.round((res.good + res.hard) / res.total * 100);
+      mount(h('div', { class: 'screen center' },
+        h('div', { class: 'card result' },
+          h('div', { class: 'big-emoji' }, pct >= 90 ? '🏆' : pct >= 60 ? '💪' : '📚'),
+          h('h2', {}, title),
+          h('p', { class: 'score' }, pct + ' %'),
+          h('p', { class: 'muted' }, `Správne ${res.good} · s pomocou ${res.hard} · chyby ${res.fail}`),
+          h('p', {}, `+${res.xp} XP · 🔥 séria ${S.streak}`),
+          h('div', { class: 'row' },
+            h('button', { class: 'btn primary', onclick: () => startSession(ids, title, size, lesson) }, 'Ďalšie kolo'),
+            h('button', { class: 'btn', onclick: home }, 'Domov')))));
+    }
+    next();
+  }
+
+  // ---------- Typy cvičení ----------
+  const RENDER = {};
+
+  RENDER.choice = (ex, done) => {
+    const opts = ex.options.length > 3 || !['der', 'die', 'das'].includes(ex.options[0]) ? shuffle(ex.options) : ex.options;
+    let answered = false;
+    const pickOpt = (o, btn) => {
+      if (answered) return; answered = true;
+      const ok = o === ex.answer;
+      for (const b of list.children) { b.disabled = true; if (b.dataset.v === ex.answer) b.classList.add('correct'); }
+      if (!ok) btn.classList.add('wrong');
+      done({ grade: ok ? 'good' : 'fail', correct: ok ? null : esc(ex.answer) });
+    };
+    const list = h('div', { class: 'choices' + (opts.every(o => o.length < 12) ? ' compact' : '') },
+      ...opts.map((o, i) => { const b = h('button', { class: 'choice' + (ex.code ? ' mono' : ''), 'data-v': o }, h('kbd', {}, i + 1), o); b.onclick = () => pickOpt(o, b); return b; }));
+    return {
+      el: h('div', {}, h('p', { class: 'q', html: ex.q }), list),
+      keys: e => { const n = parseInt(e.key, 10); if (n >= 1 && n <= opts.length && e.target.tagName !== 'INPUT') list.children[n - 1].click(); },
+    };
+  };
+
+  RENDER.input = (ex, done) => {
+    const isDe = ex.id.startsWith('de-');
+    const inp = h('input', { class: 'text' + (ex.code ? ' mono' : ''), type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Napíš odpoveď…', lang: isDe ? 'de' : 'en' });
+    const insert = ch => { const s = inp.selectionStart ?? inp.value.length; inp.value = inp.value.slice(0, s) + ch + inp.value.slice(inp.selectionEnd ?? s); inp.focus(); inp.setSelectionRange(s + ch.length, s + ch.length); };
+    const keys = isDe ? h('div', { class: 'umlauts' }, ...['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü'].map(c => h('button', { class: 'key', type: 'button', onmousedown: e => e.preventDefault(), onclick: () => insert(c) }, c))) : null;
+    let answered = false;
+    return {
+      el: h('div', {}, h('p', { class: 'q', html: ex.q }), inp, keys),
+      focus: () => inp.focus(),
+      check() {
+        if (answered) return;
+        const v = inp.value.trim();
+        if (!v) { inp.classList.add('shake'); setTimeout(() => inp.classList.remove('shake'), 400); return; }
+        answered = true; inp.disabled = true;
+        const exact = ex.answer.some(a => a.replace(/[.!?]$/, '') === v.replace(/[.!?]$/, ''));
+        const close = ex.answer.some(a => fold(a) === fold(v));
+        inp.classList.add(close ? 'correct' : 'wrong');
+        done({ grade: close ? 'good' : 'fail', correct: exact ? null : esc(ex.answer[0]), note: close && !exact ? 'Pozor na pravopis / veľké písmená.' : null });
+      },
+    };
+  };
+
+  RENDER.order = (ex, done) => {
+    const tokens = ex.words.map((w, i) => ({ w, i }));
+    let bank = shuffle(tokens);
+    if (bank.every((t, i) => t.i === i) && bank.length > 1) bank = [...bank.slice(1), bank[0]];
+    const answer = [];
+    const ansZone = h('div', { class: 'zone answer' });
+    const bankZone = h('div', { class: 'zone bank' });
+    let answered = false;
+
+    function chip(t, where) {
+      const c = h('span', { class: 'chip' + (ex.code ? ' mono' : ''), 'data-i': t.i }, t.w);
+      c.addEventListener('pointerdown', e => startDrag(e, t, where, c));
+      return c;
+    }
+    function render() {
+      ansZone.replaceChildren(...answer.map(t => chip(t, 'answer')));
+      if (!answer.length) ansZone.append(h('span', { class: 'placeholder muted' }, 'Ťukni alebo potiahni slová sem'));
+      bankZone.replaceChildren(...bank.map(t => { const c = chip(t, 'bank'); if (answer.includes(t)) c.classList.add('used'); return c; }));
+    }
+    function move(t, from, idx) {
+      if (answered) return;
+      const cur = answer.indexOf(t);
+      if (cur >= 0) answer.splice(cur, 1);
+      if (idx == null) { if (from === 'bank') answer.push(t); }
+      else answer.splice(Math.min(idx, answer.length), 0, t);
+      render();
+    }
+    function dropIndex(x, y) {
+      const chips = [...ansZone.querySelectorAll('.chip:not(.dragging)')];
+      for (let i = 0; i < chips.length; i++) {
+        const r = chips[i].getBoundingClientRect();
+        if (y < r.top) return i;
+        if (y <= r.bottom && x < r.left + r.width / 2) return i;
+      }
+      return chips.length;
+    }
+    function startDrag(e, t, where, el) {
+      if (answered || el.classList.contains('used')) return;
+      e.preventDefault();
+      const sx = e.clientX, sy = e.clientY;
+      let ghost = null;
+      const mv = ev => {
+        if (!ghost && Math.hypot(ev.clientX - sx, ev.clientY - sy) < 6) return;
+        if (!ghost) { ghost = el.cloneNode(true); ghost.classList.add('ghost'); document.body.append(ghost); el.classList.add('dragging'); }
+        ghost.style.left = ev.clientX + 'px'; ghost.style.top = ev.clientY + 'px';
+        const r = ansZone.getBoundingClientRect();
+        ansZone.classList.toggle('over', ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top - 20 && ev.clientY < r.bottom + 20);
+      };
+      const up = ev => {
+        document.removeEventListener('pointermove', mv); document.removeEventListener('pointerup', up); document.removeEventListener('pointercancel', up);
+        ansZone.classList.remove('over');
+        if (!ghost) { // ťuknutie
+          if (where === 'bank') move(t, 'bank'); else { answer.splice(answer.indexOf(t), 1); render(); }
+          return;
+        }
+        ghost.remove();
+        const r = ansZone.getBoundingClientRect();
+        const inside = ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top - 20 && ev.clientY < r.bottom + 20;
+        if (inside) move(t, where, dropIndex(ev.clientX, ev.clientY));
+        else if (where === 'answer') { answer.splice(answer.indexOf(t), 1); render(); }
+        else render();
+      };
+      document.addEventListener('pointermove', mv); document.addEventListener('pointerup', up); document.addEventListener('pointercancel', up);
+    }
+    render();
+    return {
+      el: h('div', {}, h('p', { class: 'q', html: ex.q }), ansZone, bankZone),
+      check() {
+        if (answered) return;
+        if (answer.length < tokens.length) { ansZone.classList.add('shake'); setTimeout(() => ansZone.classList.remove('shake'), 400); return; }
+        answered = true;
+        const ok = answer.map(t => t.w).join(' ') === ex.words.join(' ');
+        ansZone.classList.add(ok ? 'correct' : 'wrong');
+        done({ grade: ok ? 'good' : 'fail', correct: ok ? null : `<span class="${ex.code ? 'mono' : ''}">${esc(ex.words.join(' '))}</span>` });
+      },
+      keys: e => { if (e.key === 'Backspace' && answer.length && document.activeElement.tagName !== 'INPUT') { answer.pop(); render(); } },
+    };
+  };
+
+  RENDER.match = (ex, done) => {
+    const left = shuffle(ex.pairs.map((p, i) => ({ t: p[0], i })));
+    const right = shuffle(ex.pairs.map((p, i) => ({ t: p[1], i })));
+    let sel = null, mistakes = 0, matched = 0;
+    const col = (arr, side) => h('div', { class: 'mcol' }, ...arr.map(o => {
+      const b = h('button', { class: 'mitem', 'data-i': o.i, 'data-side': side }, o.t);
+      b.onclick = () => tap(b, side, o.i);
+      return b;
+    }));
+    const grid = h('div', { class: 'match' }, col(left, 'L'), col(right, 'R'));
+    function tap(b, side, i) {
+      if (b.classList.contains('done')) return;
+      if (!sel || sel.side === side) {
+        grid.querySelectorAll('.sel').forEach(x => x.classList.remove('sel'));
+        b.classList.add('sel'); sel = { b, side, i }; return;
+      }
+      if (sel.i === i) {
+        [sel.b, b].forEach(x => { x.classList.remove('sel'); x.classList.add('done'); });
+        matched++;
+        if (matched === ex.pairs.length) done({ grade: mistakes === 0 ? 'good' : mistakes <= 2 ? 'hard' : 'fail', note: mistakes ? `Chyby: ${mistakes}` : null });
+      } else {
+        mistakes++;
+        const a = sel.b; [a, b].forEach(x => x.classList.add('wrong'));
+        setTimeout(() => [a, b].forEach(x => x.classList.remove('wrong', 'sel')), 450);
+      }
+      sel = null;
+    }
+    return { el: h('div', {}, h('p', { class: 'q', html: ex.q }), grid) };
+  };
+
+  function resultTable(r, max = 50) {
+    if (!r.columns.length) return h('p', { class: 'muted' }, 'Dotaz nevrátil žiadne riadky.');
+    return h('div', { class: 'tablewrap' }, h('table', {},
+      h('thead', {}, h('tr', {}, ...r.columns.map(c => h('th', {}, c)))),
+      h('tbody', {}, ...r.values.slice(0, max).map(row => h('tr', {}, ...row.map(v => h('td', { class: v == null ? 'null' : typeof v === 'number' ? 'num' : '' },
+        v == null ? 'NULL' : typeof v === 'number' && !Number.isInteger(v) ? v.toFixed(2) : String(v))))))),
+      r.values.length > max ? h('p', { class: 'muted small' }, `… a ďalších ${r.values.length - max} riadkov`) : null);
+  }
+
+  function schemaBox() {
+    return h('details', { class: 'schema' }, h('summary', {}, '📋 Schéma databázy'),
+      h('div', { class: 'mono small' }, ...Object.entries(window.SQL_DB.TABLES).map(([t, c]) => h('div', {}, h('b', {}, t), ' (', c, ')'))));
+  }
+
+  function sqlEditor(initial) {
+    const ta = h('textarea', { class: 'code', spellcheck: 'false', autocapitalize: 'off', autocomplete: 'off', rows: 6, placeholder: 'SELECT …' });
+    ta.value = initial || '';
+    ta.addEventListener('keydown', e => {
+      if (e.key === 'Tab') { e.preventDefault(); insert('    '); }
+    });
+    function insert(txt) {
+      const s = ta.selectionStart, en = ta.selectionEnd;
+      ta.value = ta.value.slice(0, s) + txt + ta.value.slice(en); ta.focus(); ta.setSelectionRange(s + txt.length, s + txt.length);
+    }
+    const kw = ['SELECT', 'FROM', 'WHERE', 'JOIN', 'LEFT JOIN', 'ON', 'GROUP BY', 'HAVING', 'ORDER BY', 'DESC', 'AS', 'AND', 'COUNT(', 'SUM(', 'AVG(', 'OVER (', 'PARTITION BY', 'WITH', 'CASE WHEN', 'THEN', 'ELSE', 'END', 'IS NULL', '*', ',', '(', ')', '=', "'"];
+    const bar = h('div', { class: 'kwbar' }, ...kw.map(k => h('button', { class: 'key mono', type: 'button', onmousedown: e => e.preventDefault(),
+      onclick: () => insert(/^[A-Z]/.test(k) && !k.endsWith('(') ? (ta.value && !/\s$/.test(ta.value.slice(0, ta.selectionStart)) ? ' ' : '') + k + ' ' : k) }, k)));
+    return { ta, bar };
+  }
+
+  RENDER.sql = (ex, done) => {
+    const { ta, bar } = sqlEditor();
+    const out = h('div', { class: 'sqlout' });
+    const status = h('div', { class: 'sqlstatus' }, 'Načítavam databázu…');
+    let db = null, mismatches = 0, answered = false, expected = null;
+    SqlEngine.getDb().then(d => { db = d; expected = SqlEngine.run(db, ex.solution); status.textContent = ex.ordered ? 'Na poradí riadkov záleží.' : 'Na poradí riadkov nezáleží.'; })
+      .catch(e => { status.textContent = 'Databázu sa nepodarilo načítať: ' + e.message; });
+
+    function exec() {
+      if (!db) return null;
+      try { const r = SqlEngine.run(db, ta.value); out.replaceChildren(resultTable(r)); return r; }
+      catch (e) { out.replaceChildren(h('div', { class: 'err' }, '⚠️ ', e.message)); return null; }
+    }
+    const giveUp = h('button', { class: 'btn ghost small', onclick: () => {
+      if (answered) return; answered = true; ta.readOnly = true;
+      out.replaceChildren(h('p', { class: 'muted' }, 'Očakávaný výsledok:'), resultTable(expected));
+      done({ grade: 'fail', correct: `<pre class="sol">${esc(ex.solution)}</pre>` });
+    } }, 'Ukázať riešenie');
+    const hintBtn = ex.hint ? h('button', { class: 'btn ghost small', onclick: e => { e.target.replaceWith(h('span', { class: 'hint' }, '💡 ' + ex.hint)); mismatches = Math.max(mismatches, 1); } }, 'Nápoveda') : null;
+    ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); api.check(); } });
+
+    const api = {
+      el: h('div', {},
+        h('p', { class: 'q', html: ex.q }), schemaBox(), ta, bar,
+        h('div', { class: 'row tight' }, h('button', { class: 'btn small', onclick: exec }, '▶ Spustiť'), hintBtn, giveUp),
+        status, out),
+      focus: () => ta.focus(),
+      check() {
+        if (answered || !db) return;
+        const r = exec();
+        if (!r) return;
+        const c = SqlEngine.compare(r, expected, ex.ordered);
+        if (c.ok) {
+          answered = true; ta.readOnly = true;
+          done({ grade: mismatches ? 'hard' : 'good', note: `Vzorové riešenie:<pre class="sol">${esc(ex.solution)}</pre>` });
+        } else {
+          mismatches++;
+          out.prepend(h('div', { class: 'err' }, '✗ ', c.reason, ' Skús to upraviť.'));
+        }
+      },
+    };
+    return api;
+  };
+
+  // ---------- Pieskovisko ----------
+  function sandbox() {
+    const { ta, bar } = sqlEditor('SELECT TOP 5 * FROM orders ORDER BY order_date DESC');
+    const out = h('div', { class: 'sqlout' });
+    const run = () => SqlEngine.getDb().then(db => {
+      try { out.replaceChildren(resultTable(SqlEngine.run(db, ta.value), 200)); } catch (e) { out.replaceChildren(h('div', { class: 'err' }, '⚠️ ', e.message)); }
+    });
+    ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); } });
+    mount(h('div', { class: 'screen' },
+      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', onclick: home }, '←'), h('h2', {}, 'SQL pieskovisko')),
+      h('p', { class: 'muted' }, 'Ľubovoľné dotazy nad cvičnou databázou. Ctrl+Enter spustí. Podporované T-SQL: TOP, ISNULL, LEN, LEFT/RIGHT, YEAR/MONTH/DAY, GETDATE, CHARINDEX, STRING_AGG, window funkcie, CTE.'),
+      schemaBox(), ta, bar,
+      h('div', { class: 'row tight' }, h('button', { class: 'btn primary small', onclick: run }, '▶ Spustiť')),
+      out));
+  }
+
+  // ---------- Nastavenia ----------
+  function settings() {
+    const tokenInp = h('input', { class: 'text mono', type: 'password', placeholder: 'ghp_… alebo github_pat_…', autocomplete: 'off' });
+    const msg = h('p', { class: 'muted small' }, syncStatus);
+    const refresh = () => settings();
+    const syncBox = Sync.enabled()
+      ? h('div', {},
+        h('p', {}, '✅ Synchronizácia je zapnutá.'), msg,
+        h('div', { class: 'row' },
+          h('button', { class: 'btn primary', onclick: async () => { msg.textContent = 'Synchronizujem…'; await doSync(); msg.textContent = syncStatus; } }, 'Synchronizovať teraz'),
+          h('button', { class: 'btn', onclick: () => { Sync.disconnect(); refresh(); } }, 'Odpojiť')))
+      : h('div', {},
+        h('p', { html: 'Pokrok sa uloží do tvojho <b>súkromného GitHub Gistu</b>, takže ho máš na PC aj mobile.' }),
+        h('ol', { class: 'small' },
+          h('li', { html: 'Otvor <a target="_blank" rel="noopener" href="https://github.com/settings/tokens/new?scopes=gist&description=LearnLab%20sync">vytvorenie tokenu</a> (classic, oprávnenie <b>gist</b>, platnosť „No expiration“ alebo podľa seba).' }),
+          h('li', {}, 'Token vlož sem a klikni Pripojiť. To isté sprav na druhom zariadení (rovnaký token).')),
+        tokenInp, msg,
+        h('button', { class: 'btn primary', onclick: async () => {
+          if (!tokenInp.value.trim()) return;
+          msg.textContent = 'Pripájam…';
+          try { await Sync.connect(tokenInp.value, S); await doSync(); refresh(); }
+          catch (e) { msg.textContent = '⚠️ ' + e.message; }
+        } }, 'Pripojiť'));
+
+    const file = h('input', { type: 'file', accept: 'application/json', style: 'display:none', onchange: async e => {
+      const f = e.target.files[0]; if (!f) return;
+      try { S = Sync.merge(S, JSON.parse(await f.text())); save(); alert('Pokrok importovaný.'); } catch (err) { alert('Neplatný súbor.'); }
+    } });
+
+    mount(h('div', { class: 'screen' },
+      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', onclick: home }, '←'), h('h2', {}, 'Nastavenia')),
+      h('section', { class: 'card' }, h('h3', {}, '☁️ Synchronizácia'), syncBox),
+      h('section', { class: 'card' }, h('h3', {}, '💾 Záloha'),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn', onclick: () => {
+            const a = h('a', { href: URL.createObjectURL(new Blob([JSON.stringify(S)], { type: 'application/json' })), download: `learnlab-${today()}.json` }); a.click();
+          } }, 'Exportovať'),
+          h('button', { class: 'btn', onclick: () => file.click() }, 'Importovať'), file)),
+      h('section', { class: 'card' }, h('h3', {}, '📈 Štatistika'), statsView()),
+      h('section', { class: 'card' }, h('h3', {}, '⚠️ Reset'),
+        h('button', { class: 'btn danger', onclick: () => {
+          if (!confirm('Naozaj vymazať celý pokrok v tomto zariadení?')) return;
+          S = { v: 1, items: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: Date.now() };
+          localStorage.setItem(LS, JSON.stringify(S)); home();
+        } }, 'Vymazať pokrok'),
+        Sync.enabled() ? h('p', { class: 'muted small' }, 'Pozn.: pri ďalšej synchronizácii sa pokrok z Gistu opäť zlúči. Najprv sa odpoj.') : null)));
+  }
+
+  function statsView() {
+    const days = [];
+    for (let i = 13; i >= 0; i--) days.push(addDays(-i));
+    const max = Math.max(10, ...days.map(d => S.days[d] || 0));
+    const tot = k => Object.keys(ITEMS).filter(i => i.startsWith(k));
+    const mastered = k => tot(k).filter(i => S.items[i] && S.items[i].b >= MASTERED).length;
+    return h('div', {},
+      h('div', { class: 'chart', title: 'XP za posledných 14 dní' }, ...days.map(d =>
+        h('div', { class: 'col', title: `${d}: ${S.days[d] || 0} XP` }, h('span', { style: `height:${Math.round((S.days[d] || 0) / max * 100)}%` }), h('i', {}, d.slice(8))))),
+      h('p', { class: 'small' }, `🇩🇪 Nemčina: ${mastered('de-')}/${tot('de-').length} zvládnuté · 🗄️ SQL: ${mastered('sql-')}/${tot('sql-').length} zvládnuté`));
+  }
+
+  // ---------- Štart ----------
+  home();
+  if (Sync.enabled()) doSync(() => { if ($app.querySelector('.lessons')) home(); });
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && Sync.enabled() && pushTimer) doSync(); });
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js');
+})();
