@@ -20,14 +20,18 @@
   const dayStr = d => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
   const today = () => dayStr(new Date());
   const addDays = (n) => { const d = new Date(); d.setDate(d.getDate() + n); return dayStr(d); };
+  // Porovnanie odpovedí: bez ohľadu na veľké písmená, interpunkciu a diakritiku (ä = ae, é = e, ñ = n).
   const fold = s => String(s).toLowerCase().normalize('NFC').replace(/ä/g, 'ae').replace(/ö/g, 'oe').replace(/ü/g, 'ue')
-    .replace(/ß/g, 'ss').replace(/[.!?,;:…„“"]+/g, '').replace(/\s+/g, ' ').trim();
+    .replace(/ß/g, 'ss').normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/[’‘`]/g, "'")
+    .replace(/[.!?,;:…„“"¿¡]+/g, '').replace(/\s+/g, ' ').trim();
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   // ---------- Obsah ----------
   const TRACKS = {
-    de: { title: 'Nemčina', icon: '🇩🇪', lessons: window.DE_LESSONS },
-    sql: { title: 'SQL', icon: '🗄️', lessons: window.SQL_LESSONS },
+    de: { title: 'Nemčina', short: 'DE', icon: '🇩🇪', lang: 'de-DE', lessons: window.DE_LESSONS, keys: ['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü'], daily: 12 },
+    en: { title: 'Angličtina', short: 'EN', icon: '🇬🇧', lang: 'en-GB', lessons: window.EN_LESSONS, daily: 12 },
+    es: { title: 'Španielčina', short: 'ES', icon: '🇪🇸', lang: 'es-ES', lessons: window.ES_LESSONS, keys: ['á', 'é', 'í', 'ó', 'ú', 'ñ', 'ü', '¿', '¡'], daily: 12 },
+    sql: { title: 'SQL', short: 'SQL', icon: '🗄️', lessons: window.SQL_LESSONS, daily: 8 },
   };
   const ITEMS = {}, LESSON_OF = {};
   for (const [tk, t] of Object.entries(TRACKS)) for (const l of t.lessons) {
@@ -112,7 +116,7 @@
     const due = shuffle(ids.filter(isDue)).sort((a, b) => S.items[a].due.localeCompare(S.items[b].due));
     let fresh = ids.filter(id => !S.items[id]);
     if (spec.daily) { // v dennom tréningu len pár nových z každej oblasti
-      const per = spec.daily === 'mix' ? 3 : 6;
+      const per = spec.daily === 'mix' ? 2 : 6;
       fresh = Object.keys(TRACKS).flatMap(t => fresh.filter(id => LESSON_OF[id].track === t).slice(0, per));
     }
     const picks = [...due, ...fresh].slice(0, size).map(stat);
@@ -130,9 +134,9 @@
   }
   const dueCount = track => TRACKS[track].lessons.reduce((n, l) => n + lessonStats(l).due, 0);
   function dailySpec(track) {
-    const tracks = track === 'mix' ? ['de', 'sql'] : [track];
+    const tracks = track === 'mix' ? Object.keys(TRACKS) : [track];
     return { title: track === 'mix' ? 'Mix – denný tréning' : TRACKS[track].title + ' – denný tréning', daily: track,
-      lessons: tracks.flatMap(t => TRACKS[t].lessons), size: track === 'sql' ? 8 : 12, mode: 'smart' };
+      lessons: tracks.flatMap(t => TRACKS[t].lessons), size: track === 'mix' ? 14 : TRACKS[track].daily, mode: 'smart' };
   }
 
   // ---------- Obrazovky ----------
@@ -150,19 +154,22 @@
   }
 
   function home() {
+    if (!TRACKS[tab]) tab = 'de';
     const t = TRACKS[tab];
-    const dueDe = dueCount('de'), dueSql = dueCount('sql');
+    const dues = Object.fromEntries(Object.keys(TRACKS).map(k => [k, dueCount(k)]));
+    const dueAll = Object.values(dues).reduce((a, b) => a + b, 0);
     const view = h('div', { class: 'screen' },
       header(h('button', { class: 'icon-btn', title: 'Nastavenia', onclick: settings }, '⚙️')),
       h('section', { class: 'card hero' },
         h('h2', {}, 'Dnešný tréning'),
-        h('p', { class: 'muted' }, dueDe + dueSql ? `Na zopakovanie čaká ${dueDe + dueSql} položiek.` : 'Všetko zopakované – dostaneš nové a generované úlohy.'),
-        h('div', { class: 'row' },
-          h('button', { class: 'btn primary', onclick: () => startSession(dailySpec('de')) }, '🇩🇪 Nemčina', dueDe ? h('span', { class: 'badge' }, dueDe) : null),
-          h('button', { class: 'btn primary', onclick: () => startSession(dailySpec('sql')) }, '🗄️ SQL', dueSql ? h('span', { class: 'badge' }, dueSql) : null),
+        h('p', { class: 'muted' }, dueAll ? `Na zopakovanie čaká ${dueAll} položiek.` : 'Všetko zopakované – dostaneš nové a generované úlohy.'),
+        h('div', { class: 'row hero-btns' },
+          ...Object.entries(TRACKS).map(([k, t]) => h('button', { class: 'btn primary', onclick: () => startSession(dailySpec(k)) },
+            t.icon + ' ' + t.title, dues[k] ? h('span', { class: 'badge' }, dues[k]) : null)),
           h('button', { class: 'btn', onclick: () => startSession(dailySpec('mix')) }, '🔀 Mix'))),
       h('nav', { class: 'tabs' }, ...Object.entries(TRACKS).map(([k, v]) =>
-        h('button', { class: 'tab' + (k === tab ? ' active' : ''), onclick: () => { tab = k; localStorage.setItem('learnapp.tab', k); home(); } }, v.icon + ' ' + v.title))),
+        h('button', { class: 'tab' + (k === tab ? ' active' : ''), onclick: () => { tab = k; localStorage.setItem('learnapp.tab', k); home(); } },
+          v.icon, h('span', { class: 'tab-long' }, ' ' + v.title), h('span', { class: 'tab-short' }, ' ' + v.short)))),
       h('ul', { class: 'lessons' }, ...t.lessons.map(l => {
         const st = lessonStats(l);
         const pct = Math.round(st.m / st.total * 100);
@@ -278,9 +285,11 @@
           out.correct ? h('div', { class: 'fbline', html: 'Správne: ' + out.correct }) : null,
           ex.explain ? h('div', { class: 'fbline muted', html: ex.explain }) : null,
           out.note ? h('div', { class: 'fbline', html: out.note }) : null,
+          sayBtn(ex),
           !ok && !q.retry ? h('div', { class: 'fbline small muted' }, '↻ Táto úloha sa o chvíľu vráti.') : null,
           h('button', { class: 'btn wide ' + (ok ? 'success' : 'danger'), onclick: next }, 'Pokračovať', h('kbd', { class: 'hk' }, 'Enter'))));
       keyHandler = e => { if (e.key === 'Enter') { e.preventDefault(); next(); } };
+      if (localStorage.getItem('learnapp.autosay') === '1') speak(ex);
       document.activeElement && document.activeElement.blur && document.activeElement.blur();
       footer.scrollIntoView({ block: 'end', behavior: 'smooth' });
     }
@@ -306,6 +315,33 @@
     next();
   }
 
+  // ---------- Čítanie nahlas (Web Speech API) ----------
+  const strip = html => { const d = document.createElement('div'); d.innerHTML = html; return d.textContent; };
+  function sayText(ex) {
+    if (ex.say) return ex.say;
+    if (ex.type === 'order') return ex.words.join(' ');
+    const b = (ex.q || '').match(/<b>([\s\S]*?)<\/b>/);
+    if (b && b[1].includes('___') && ex.answer) return strip(b[1]).replace('___', [].concat(ex.answer)[0]).replace(/\s*\(.*?\)\s*$/, '');
+    return null;
+  }
+  const canSpeak = 'speechSynthesis' in window;
+  function speak(ex) {
+    const T = TRACKS[ex.lesson.track], text = sayText(ex);
+    if (!canSpeak || !T.lang || !text) return;
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = T.lang; u.rate = T.lang.startsWith('es') ? 0.85 : 0.95;
+    const v = speechSynthesis.getVoices().find(x => x.lang.replace('_', '-').startsWith(T.lang.slice(0, 2)) && x.lang.replace('_', '-') === T.lang)
+      || speechSynthesis.getVoices().find(x => x.lang.startsWith(T.lang.slice(0, 2)));
+    if (v) u.voice = v;
+    speechSynthesis.speak(u);
+  }
+  function sayBtn(ex) {
+    if (!canSpeak || !TRACKS[ex.lesson.track].lang || !sayText(ex)) return null;
+    return h('button', { class: 'btn ghost small say', type: 'button', onclick: () => speak(ex) }, '🔊 ', sayText(ex));
+  }
+  if (canSpeak) speechSynthesis.getVoices();
+
   // ---------- Typy cvičení ----------
   const RENDER = {};
 
@@ -328,10 +364,10 @@
   };
 
   RENDER.input = (ex, done) => {
-    const isDe = ex.id.startsWith('de-');
-    const inp = h('input', { class: 'text' + (ex.code ? ' mono' : ''), type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Napíš odpoveď…', lang: isDe ? 'de' : 'en' });
+    const T = TRACKS[ex.lesson.track];
+    const inp = h('input', { class: 'text' + (ex.code ? ' mono' : ''), type: 'text', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Napíš odpoveď…', lang: (T.lang || 'en').slice(0, 2) });
     const insert = ch => { const s = inp.selectionStart ?? inp.value.length; inp.value = inp.value.slice(0, s) + ch + inp.value.slice(inp.selectionEnd ?? s); inp.focus(); inp.setSelectionRange(s + ch.length, s + ch.length); };
-    const keys = isDe ? h('div', { class: 'umlauts' }, ...['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü'].map(c => h('button', { class: 'key', type: 'button', onmousedown: e => e.preventDefault(), onclick: () => insert(c) }, c))) : null;
+    const keys = T.keys && !ex.code ? h('div', { class: 'umlauts' }, ...T.keys.map(c => h('button', { class: 'key', type: 'button', onmousedown: e => e.preventDefault(), onclick: () => insert(c) }, c))) : null;
     let answered = false;
     return {
       el: h('div', {}, h('p', { class: 'q', html: ex.q }), inp, keys),
@@ -344,7 +380,9 @@
         const exact = ex.answer.some(a => a.replace(/[.!?]$/, '') === v.replace(/[.!?]$/, ''));
         const close = ex.answer.some(a => fold(a) === fold(v));
         inp.classList.add(close ? 'correct' : 'wrong');
-        done({ grade: close ? 'good' : 'fail', correct: exact ? null : esc(ex.answer[0]), note: close && !exact ? 'Pozor na pravopis / veľké písmená.' : null });
+        const exactCI = ex.answer.some(a => a.toLowerCase().replace(/[.!?]$/, '') === v.toLowerCase().replace(/[.!?]$/, ''));
+        done({ grade: close ? 'good' : 'fail', correct: exact ? null : esc(ex.answer[0]),
+          note: close && !exact ? (exactCI ? 'Pozor na veľké písmená.' : 'Uznané, ale pozor na diakritiku / pravopis.') : null });
       },
     };
   };
@@ -617,6 +655,10 @@
     mount(h('div', { class: 'screen' },
       h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', onclick: home }, '←'), h('h2', {}, 'Nastavenia')),
       h('section', { class: 'card' }, h('h3', {}, '☁️ Synchronizácia'), syncBox),
+      h('section', { class: 'card' }, h('h3', {}, '🔊 Výslovnosť'),
+        h('label', { class: 'switch' }, h('input', { type: 'checkbox', checked: localStorage.getItem('learnapp.autosay') === '1',
+          onchange: e => localStorage.setItem('learnapp.autosay', e.target.checked ? '1' : '0') }), ' Automaticky prečítať správnu odpoveď (nemčina, angličtina, španielčina)'),
+        h('p', { class: 'muted small' }, canSpeak ? 'Používa hlasy zabudované v prehliadači/telefóne. Ak hlas chýba, doinštaluj jazyk v nastaveniach systému.' : 'Tento prehliadač nepodporuje čítanie nahlas.')),
       h('section', { class: 'card' }, h('h3', {}, '💾 Záloha'),
         h('div', { class: 'row' },
           h('button', { class: 'btn', onclick: () => {
@@ -642,7 +684,10 @@
     return h('div', {},
       h('div', { class: 'chart', title: 'XP za posledných 14 dní' }, ...days.map(d =>
         h('div', { class: 'col', title: `${d}: ${S.days[d] || 0} XP` }, h('span', { style: `height:${Math.round((S.days[d] || 0) / max * 100)}%` }), h('i', {}, d.slice(8))))),
-      h('p', { class: 'small' }, `🇩🇪 Nemčina: ${mastered('de-')}/${tot('de-').length} zvládnuté · 🗄️ SQL: ${mastered('sql-')}/${tot('sql-').length} zvládnuté`));
+      h('div', { class: 'small' }, ...Object.entries(TRACKS).map(([k, t]) => {
+        const g = t.lessons.reduce((a, l) => a + (S.gen[l.id] ? S.gen[l.id].ok + S.gen[l.id].ko : 0), 0);
+        return h('div', {}, `${t.icon} ${t.title}: ${mastered(k + '-')}/${tot(k + '-').length} zvládnuté` + (g ? ` · ♾️ ${g} generovaných` : ''));
+      })));
   }
 
   // ---------- Štart ----------

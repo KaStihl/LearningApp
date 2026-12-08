@@ -196,3 +196,11 @@ ol.small { padding-left: 20px; }
 .cmp p { margin: 0 0 4px; }
 @media (max-width: 560px) { .cmp { grid-template-columns: 1fr; } }
 .actions.has-fb { position: static; background: none; }
+.tabs { grid-template-columns: repeat(4, 1fr); }
+.tab { padding: 10px 4px; }
+.tab-short { display: none; }
+@media (max-width: 560px) { .tab-long { display: none; } .tab-short { display: inline; } }
+.hero-btns .btn { flex: 1 1 140px; }
+.say { margin-top: 2px; justify-self: start; text-align: left; min-height: 34px; height: auto; padding: 4px 10px; }
+.switch { display: flex; gap: 8px; align-items: center; cursor: pointer; }
+.switch input { width: 20px; height: 20px; accent-color: var(--accent); }
