@@ -11,7 +11,11 @@
     }
     // T-SQL funkcie LEFT/RIGHT kolidujú s kľúčovými slovami JOIN-ov
     s = s.replace(/\bLEFT\s*\(/gi, 'TSQL_LEFT(').replace(/\bRIGHT\s*\(/gi, 'TSQL_RIGHT(').replace(/\bISNULL\s*\(/gi, 'TSQL_ISNULL(');
-    s = s.replace(/\bGETDATE\s*\(\s*\)/gi, "datetime('now')");
+    s = s.replace(/\bGETDATE\s*\(\s*\)/gi, "date('now')");
+    // DATEDIFF(day, a, b) / DATEADD(month, n, d) – časť dátumu je v T-SQL bez úvodzoviek
+    s = s.replace(/\b(DATEDIFF|DATEADD|DATEPART)\s*\(\s*(year|yy|yyyy|quarter|qq|month|mm|m|week|wk|ww|day|dd|d)\s*,/gi,
+      (_, fn, part) => `TSQL_${fn.toUpperCase()}('${part.toLowerCase()}',`);
+    s = s.replace(/\bEOMONTH\s*\(/gi, 'TSQL_EOMONTH(');
     return s;
   }
 
@@ -25,20 +29,50 @@
     db.create_function('TSQL_LEFT', (s, n) => (s == null ? null : String(s).slice(0, n)));
     db.create_function('TSQL_RIGHT', (s, n) => (s == null ? null : n <= 0 ? '' : String(s).slice(-n)));
     db.create_function('CHARINDEX', (sub, s) => (s == null ? null : String(s).indexOf(sub) + 1));
+    const unit = p => ({ yy: 'year', yyyy: 'year', qq: 'quarter', mm: 'month', m: 'month', wk: 'week', ww: 'week', dd: 'day', d: 'day' }[p] || p);
+    const iso = dt => dt.toISOString().slice(0, 10);
+    db.create_function('TSQL_DATEDIFF', (p, a, b) => {
+      if (a == null || b == null) return null;
+      const x = d(a), y = d(b), u = unit(p);
+      if (u === 'day') return Math.round((y - x) / 86400000);
+      if (u === 'week') return Math.floor((y - x) / 86400000 / 7);
+      const months = (y.getUTCFullYear() - x.getUTCFullYear()) * 12 + y.getUTCMonth() - x.getUTCMonth();
+      return u === 'month' ? months : u === 'quarter' ? Math.floor(y.getUTCMonth() / 3) - Math.floor(x.getUTCMonth() / 3) + (y.getUTCFullYear() - x.getUTCFullYear()) * 4 : y.getUTCFullYear() - x.getUTCFullYear();
+    });
+    db.create_function('TSQL_DATEADD', (p, n, v) => {
+      if (v == null) return null;
+      const x = d(v), u = unit(p);
+      if (u === 'day') x.setUTCDate(x.getUTCDate() + n);
+      else if (u === 'week') x.setUTCDate(x.getUTCDate() + 7 * n);
+      else if (u === 'month') x.setUTCMonth(x.getUTCMonth() + n);
+      else if (u === 'quarter') x.setUTCMonth(x.getUTCMonth() + 3 * n);
+      else x.setUTCFullYear(x.getUTCFullYear() + n);
+      return iso(x);
+    });
+    db.create_function('TSQL_DATEPART', (p, v) => {
+      if (v == null) return null;
+      const x = d(v), u = unit(p);
+      return u === 'year' ? x.getUTCFullYear() : u === 'month' ? x.getUTCMonth() + 1 : u === 'quarter' ? Math.floor(x.getUTCMonth() / 3) + 1 : u === 'day' ? x.getUTCDate() : null;
+    });
+    db.create_function('TSQL_EOMONTH', v => (v == null ? null : iso(new Date(Date.UTC(d(v).getUTCFullYear(), d(v).getUTCMonth() + 1, 0)))));
     db.create_function('CONCAT', (...a) => a.map(x => (x == null ? '' : x)).join(''));
   }
 
+  let dbReady = null;
   function getDb() {
     if (!dbPromise) {
       dbPromise = initSqlJs({ locateFile: f => 'vendor/' + f }).then(SQL => {
         const db = new SQL.Database();
         registerFunctions(db);
         db.exec(window.SQL_DB.SCHEMA);
+        dbReady = db;
         return db;
       });
     }
     return dbPromise;
   }
+  // Vráti databázu synchrónne, ak je už načítaná (inak null).
+  const peek = () => dbReady;
 
   function run(db, query) {
     const res = db.exec(tsqlToSqlite(query));
@@ -67,5 +101,5 @@
     return { ok: true };
   }
 
-  window.SqlEngine = { getDb, run, compare, tsqlToSqlite };
+  window.SqlEngine = { getDb, peek, run, compare, tsqlToSqlite };
 })();

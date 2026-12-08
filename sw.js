@@ -1,6 +1,6 @@
 // Offline podpora: sieť má prednosť, pri výpadku sa použije cache.
-const CACHE = 'learnlab-v1';
-const ASSETS = ['./', 'index.html', 'css/style.css', 'js/app.js', 'js/data-de.js', 'js/data-sql.js', 'js/sqlengine.js', 'js/sync.js',
+const CACHE = 'learnlab-v4';
+const ASSETS = ['./', 'index.html', 'css/style.css', 'js/app.js', 'js/data-de.js', 'js/data-en.js', 'js/data-es.js', 'js/data-sql.js', 'js/sqlengine.js', 'js/gen-de.js', 'js/gen-sql.js', 'js/sync.js',
   'vendor/sql-wasm.js', 'vendor/sql-wasm.wasm', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => { e.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS))); self.skipWaiting(); });
 self.addEventListener('activate', e => {
