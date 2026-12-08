@@ -26,6 +26,11 @@
       if (!out.items[id] || (it.t || 0) > (out.items[id].t || 0)) out.items[id] = it;
     }
     for (const [d, x] of Object.entries(b.days || {})) out.days[d] = Math.max(out.days[d] || 0, x);
+    out.gen = { ...(a.gen || {}) };
+    for (const [k, g] of Object.entries(b.gen || {})) {
+      const cur = out.gen[k];
+      if (!cur || g.ok + g.ko > cur.ok + cur.ko) out.gen[k] = g;
+    }
     out.xp = Math.max(a.xp || 0, b.xp || 0);
     if ((b.lastDay || '') > (a.lastDay || '')) { out.lastDay = b.lastDay; out.streak = b.streak; }
     else if (b.lastDay === a.lastDay) out.streak = Math.max(a.streak || 0, b.streak || 0);

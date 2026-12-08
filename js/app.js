@@ -30,7 +30,11 @@
     sql: { title: 'SQL', icon: '🗄️', lessons: window.SQL_LESSONS },
   };
   const ITEMS = {}, LESSON_OF = {};
-  for (const [tk, t] of Object.entries(TRACKS)) for (const l of t.lessons) { l.track = tk; for (const it of l.items) { ITEMS[it.id] = it; LESSON_OF[it.id] = l; } }
+  for (const [tk, t] of Object.entries(TRACKS)) for (const l of t.lessons) {
+    l.track = tk; l.gen = (window.GEN || {})[l.id];
+    for (const it of l.items) { ITEMS[it.id] = it; LESSON_OF[it.id] = l; }
+  }
+  const pick = a => a[Math.floor(Math.random() * a.length)];
 
   // ---------- Stav a opakovanie (Leitner) ----------
   const LS = 'learnapp.v1';
@@ -38,8 +42,8 @@
   const MASTERED = 4;
   let S = load();
   function load() {
-    try { const s = JSON.parse(localStorage.getItem(LS)); if (s && s.items) return s; } catch (e) { /* prázdny stav */ }
-    return { v: 1, items: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: 0 };
+    try { const s = JSON.parse(localStorage.getItem(LS)); if (s && s.items) return Object.assign({ gen: {}, days: {} }, s); } catch (e) { /* prázdny stav */ }
+    return { v: 1, items: {}, gen: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: 0 };
   }
   let pushTimer = null, syncStatus = '';
   function save() {
@@ -55,21 +59,26 @@
     clearTimeout(pushTimer);
     try {
       syncStatus = 'Synchronizujem…';
-      S = await Sync.sync(S);
+      S = Object.assign({ gen: {}, days: {} }, await Sync.sync(S));
       localStorage.setItem(LS, JSON.stringify(S));
       syncStatus = 'Synchronizované ' + new Date().toLocaleTimeString('sk', { hour: '2-digit', minute: '2-digit' });
     } catch (e) { syncStatus = 'Chyba synchronizácie: ' + e.message; }
     if (rerender) rerender();
   }
 
-  function record(id, grade) { // grade: good | hard | fail
-    const it = S.items[id] || { b: 0, due: today(), ok: 0, ko: 0 };
-    if (grade === 'good') { it.b = Math.min(it.b + 1, INTERVALS.length - 1); it.ok++; }
-    else if (grade === 'hard') { it.b = Math.max(1, it.b); it.ok++; }
-    else { it.b = 0; it.ko++; }
-    it.due = addDays(grade === 'hard' ? 1 : INTERVALS[it.b]);
-    it.t = Date.now();
-    S.items[id] = it;
+  function record(ex, grade) { // grade: good | hard | fail
+    if (ex.gen) {
+      const g = S.gen[ex.lesson.id] || (S.gen[ex.lesson.id] = { ok: 0, ko: 0 });
+      grade === 'fail' ? g.ko++ : g.ok++;
+    } else {
+      const it = S.items[ex.id] || { b: 0, due: today(), ok: 0, ko: 0 };
+      if (grade === 'good') { it.b = Math.min(it.b + 1, INTERVALS.length - 1); it.ok++; }
+      else if (grade === 'hard') { it.b = Math.max(1, it.b); it.ok++; }
+      else { it.b = 0; it.ko++; }
+      it.due = addDays(grade === 'hard' ? 1 : INTERVALS[it.b]);
+      it.t = Date.now();
+      S.items[ex.id] = it;
+    }
     const xp = { good: 10, hard: 5, fail: 1 }[grade];
     S.xp += xp;
     const d = today();
@@ -82,27 +91,48 @@
   const lessonStats = l => {
     let m = 0, due = 0, seen = 0;
     for (const it of l.items) { const r = S.items[it.id]; if (r) { seen++; if (r.b >= MASTERED) m++; if (r.due <= today()) due++; } }
-    return { m, due, seen, total: l.items.length };
+    const g = S.gen[l.id] || { ok: 0, ko: 0 };
+    return { m, due, seen, total: l.items.length, gTotal: g.ok + g.ko, gAcc: g.ok + g.ko ? Math.round(g.ok / (g.ok + g.ko) * 100) : null };
   };
 
-  function buildSession(ids, size) {
-    const due = shuffle(ids.filter(isDue)).sort((a, b) => S.items[a].due.localeCompare(S.items[b].due));
-    const fresh = ids.filter(id => !S.items[id]);
-    const rest = shuffle(ids.filter(id => S.items[id] && !isDue(id))).sort((a, b) => S.items[a].b - S.items[b].b);
-    const pick = [...due, ...fresh, ...rest].slice(0, size);
-    return shuffle(pick);
+  let genCounter = 0;
+  function generate(lessons) {
+    const l = pick(lessons);
+    const ex = l.gen();
+    return Object.assign(ex, { id: `g:${l.id}:${++genCounter}`, gen: true, lesson: l });
   }
-  function dailyIds(track) {
-    const tracks = track === 'mix' ? ['de', 'sql'] : [track];
-    const ids = [];
-    for (const t of tracks) {
-      const lessons = TRACKS[t].lessons;
-      ids.push(...lessons.flatMap(l => l.items.map(i => i.id)).filter(isDue));
-      // nové položky z prvých nedokončených lekcií
-      const fresh = lessons.flatMap(l => l.items.filter(i => !S.items[i.id]).map(i => i.id));
-      ids.push(...fresh.slice(0, track === 'mix' ? 4 : 8));
+  const stat = id => Object.assign(ITEMS[id], { lesson: LESSON_OF[id] });
+
+  // Zostaví kolo: najprv položky na zopakovanie, potom nové, potom generované (alebo najslabšie staré).
+  function buildQueue(spec) {
+    const { lessons, size, mode } = spec;
+    const genLessons = lessons.filter(l => l.gen);
+    if (mode === 'gen') return Array.from({ length: size }, () => generate(genLessons));
+    const ids = lessons.flatMap(l => l.items.map(i => i.id));
+    const due = shuffle(ids.filter(isDue)).sort((a, b) => S.items[a].due.localeCompare(S.items[b].due));
+    let fresh = ids.filter(id => !S.items[id]);
+    if (spec.daily) { // v dennom tréningu len pár nových z každej oblasti
+      const per = spec.daily === 'mix' ? 3 : 6;
+      fresh = Object.keys(TRACKS).flatMap(t => fresh.filter(id => LESSON_OF[id].track === t).slice(0, per));
     }
-    return ids;
+    const picks = [...due, ...fresh].slice(0, size).map(stat);
+    if (picks.length < size) {
+      // Precvičené lekcie s generátorom → nové generované úlohy, inak najslabšie zvládnuté položky.
+      const started = genLessons.filter(l => l.items.some(i => S.items[i.id]));
+      const pool = started.length ? started : genLessons;
+      if (pool.length) while (picks.length < size) picks.push(generate(pool));
+      else {
+        const rest = shuffle(ids.filter(id => S.items[id] && !isDue(id))).sort((a, b) => S.items[a].b - S.items[b].b);
+        picks.push(...rest.slice(0, size - picks.length).map(stat));
+      }
+    }
+    return shuffle(picks);
+  }
+  const dueCount = track => TRACKS[track].lessons.reduce((n, l) => n + lessonStats(l).due, 0);
+  function dailySpec(track) {
+    const tracks = track === 'mix' ? ['de', 'sql'] : [track];
+    return { title: track === 'mix' ? 'Mix – denný tréning' : TRACKS[track].title + ' – denný tréning', daily: track,
+      lessons: tracks.flatMap(t => TRACKS[t].lessons), size: track === 'sql' ? 8 : 12, mode: 'smart' };
   }
 
   // ---------- Obrazovky ----------
@@ -121,29 +151,28 @@
 
   function home() {
     const t = TRACKS[tab];
-    const dueAll = id => Object.keys(ITEMS).filter(i => i.startsWith(id) && isDue(i)).length;
-    const dueDe = dueAll('de-'), dueSql = dueAll('sql-');
+    const dueDe = dueCount('de'), dueSql = dueCount('sql');
     const view = h('div', { class: 'screen' },
       header(h('button', { class: 'icon-btn', title: 'Nastavenia', onclick: settings }, '⚙️')),
       h('section', { class: 'card hero' },
         h('h2', {}, 'Dnešný tréning'),
-        h('p', { class: 'muted' }, dueDe + dueSql ? `Na zopakovanie čaká ${dueDe + dueSql} položiek.` : 'Všetko zopakované – pridáme nové učivo.'),
+        h('p', { class: 'muted' }, dueDe + dueSql ? `Na zopakovanie čaká ${dueDe + dueSql} položiek.` : 'Všetko zopakované – dostaneš nové a generované úlohy.'),
         h('div', { class: 'row' },
-          h('button', { class: 'btn primary', onclick: () => startSession(dailyIds('de'), 'Nemčina – denný tréning', 12) }, '🇩🇪 Nemčina', dueDe ? h('span', { class: 'badge' }, dueDe) : null),
-          h('button', { class: 'btn primary', onclick: () => startSession(dailyIds('sql'), 'SQL – denný tréning', 8) }, '🗄️ SQL', dueSql ? h('span', { class: 'badge' }, dueSql) : null),
-          h('button', { class: 'btn', onclick: () => startSession(dailyIds('mix'), 'Mix', 12) }, '🔀 Mix'))),
+          h('button', { class: 'btn primary', onclick: () => startSession(dailySpec('de')) }, '🇩🇪 Nemčina', dueDe ? h('span', { class: 'badge' }, dueDe) : null),
+          h('button', { class: 'btn primary', onclick: () => startSession(dailySpec('sql')) }, '🗄️ SQL', dueSql ? h('span', { class: 'badge' }, dueSql) : null),
+          h('button', { class: 'btn', onclick: () => startSession(dailySpec('mix')) }, '🔀 Mix'))),
       h('nav', { class: 'tabs' }, ...Object.entries(TRACKS).map(([k, v]) =>
         h('button', { class: 'tab' + (k === tab ? ' active' : ''), onclick: () => { tab = k; localStorage.setItem('learnapp.tab', k); home(); } }, v.icon + ' ' + v.title))),
       h('ul', { class: 'lessons' }, ...t.lessons.map(l => {
         const st = lessonStats(l);
         const pct = Math.round(st.m / st.total * 100);
         return h('li', {},
-          h('button', { class: 'lesson', onclick: () => startSession(l.items.map(i => i.id), l.title, 10, l) },
+          h('button', { class: 'lesson', onclick: () => lessonView(l) },
             h('span', { class: 'licon' }, l.icon),
             h('span', { class: 'lbody' },
-              h('span', { class: 'ltitle' }, l.title),
+              h('span', { class: 'ltitle' }, l.title, l.gen ? h('span', { class: 'inf', title: 'Má generátor nekonečných úloh' }, '♾️') : null),
               h('span', { class: 'bar' }, h('span', { style: `width:${pct}%` })),
-              h('span', { class: 'lmeta' }, `${st.m}/${st.total} zvládnuté` + (st.seen < st.total ? ` · ${st.total - st.seen} nových` : ''))),
+              h('span', { class: 'lmeta' }, `${st.m}/${st.total} zvládnuté` + (st.seen < st.total ? ` · ${st.total - st.seen} nových` : '') + (st.gTotal ? ` · ♾️ ${st.gTotal}× (${st.gAcc} %)` : ''))),
             st.due ? h('span', { class: 'badge' }, st.due) : h('span', { class: 'chev' }, '›')));
       })),
       tab === 'sql' ? h('button', { class: 'btn ghost wide', onclick: sandbox }, '🧪 Voľné SQL pieskovisko') : null,
@@ -151,19 +180,50 @@
     mount(view);
   }
 
+  function lessonView(l) {
+    const st = lessonStats(l);
+    const pct = Math.round(st.m / st.total * 100);
+    const counts = {};
+    for (const it of l.items) counts[it.type] = (counts[it.type] || 0) + 1;
+    const TYPE = { choice: 'výber', input: 'vpisovanie', order: 'zoraďovanie', match: 'spájanie', sql: 'písanie SQL' };
+    mount(h('div', { class: 'screen' },
+      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', onclick: home }, '←'), h('h2', {}, l.icon + ' ' + l.title)),
+      l.tip ? h('div', { class: 'tip' }, '💡 ', l.tip) : null,
+      h('section', { class: 'card' },
+        h('div', { class: 'kpis' },
+          h('div', {}, h('b', {}, `${st.m}/${st.total}`), h('span', { class: 'muted small' }, 'zvládnuté')),
+          h('div', {}, h('b', {}, String(st.due)), h('span', { class: 'muted small' }, 'na zopakovanie')),
+          h('div', {}, h('b', {}, String(st.total - st.seen)), h('span', { class: 'muted small' }, 'nových')),
+          l.gen ? h('div', {}, h('b', {}, st.gAcc == null ? '–' : st.gAcc + ' %'), h('span', { class: 'muted small' }, `úspešnosť ♾️ (${st.gTotal})`)) : null),
+        h('span', { class: 'bar' }, h('span', { style: `width:${pct}%` })),
+        h('p', { class: 'muted small' }, 'Typy: ' + Object.entries(counts).map(([k, v]) => `${TYPE[k]} ${v}`).join(' · '))),
+      h('div', { class: 'stack' },
+        h('button', { class: 'btn primary wide', onclick: () => startSession({ title: l.title, lessons: [l], size: 10, mode: 'smart', lesson: l }) },
+          st.seen < st.total || st.due ? '▶ Precvičiť' : '▶ Precvičiť znova',
+          h('span', { class: 'btn-sub' }, st.due ? `${st.due} na zopakovanie` : st.seen < st.total ? 'nové úlohy' : l.gen ? 'doplní generované' : 'najslabšie položky')),
+        l.gen ? h('button', { class: 'btn wide', onclick: () => startSession({ title: l.title + ' ♾️', lessons: [l], size: 10, mode: 'gen', lesson: l }) },
+          '♾️ Nekonečný tréning', h('span', { class: 'btn-sub' }, 'vždy nové generované úlohy')) : null)));
+  }
+
   // ---------- Session ----------
-  function startSession(ids, title, size, lesson) {
-    const order = buildSession([...new Set(ids)], size);
+  async function startSession(spec) {
+    if (spec.lessons.some(l => l.track === 'sql')) {
+      if (!SqlEngine.peek()) $app.replaceChildren(h('p', { class: 'loading' }, 'Načítavam databázu…'));
+      try { await SqlEngine.getDb(); } catch (e) { /* úlohy ukážu chybu samé */ }
+    }
+    const order = buildQueue(spec);
     if (!order.length) { alert('Žiadne položky.'); return; }
-    const queue = order.map(id => ({ id, retry: false }));
+    const { title, lesson } = spec;
+    const queue = order.map(ex => ({ ex, retry: false }));
     const res = { good: 0, hard: 0, fail: 0, xp: 0, total: order.length };
     let pos = 0, done = 0;
 
     const progress = h('div', { class: 'bar big' }, h('span', { style: 'width:0%' }));
+    const counter = h('span', { class: 'counter muted' }, `0/${res.total}`);
     const body = h('main', { class: 'ex' });
     const footer = h('footer', { class: 'actions' });
     const view = h('div', { class: 'screen session' },
-      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', title: 'Ukončiť', onclick: () => { if (done === 0 || confirm('Ukončiť cvičenie?')) home(); } }, '✕'), progress),
+      h('div', { class: 'sbar' }, h('button', { class: 'icon-btn', title: 'Ukončiť', onclick: () => { if (done === 0 || confirm('Ukončiť cvičenie? Doterajší pokrok zostane uložený.')) home(); } }, '✕'), progress, counter),
       body, footer);
     mount(view);
 
@@ -171,64 +231,76 @@
     const onKey = e => keyHandler && keyHandler(e);
     document.addEventListener('keydown', onKey);
     cleanup = () => document.removeEventListener('keydown', onKey);
+    const tipShown = new Set();
+    const setProgress = () => { progress.firstChild.style.width = Math.round(done / res.total * 100) + '%'; counter.textContent = `${done}/${res.total}`; };
 
     function next() {
-      progress.firstChild.style.width = Math.round(done / res.total * 100) + '%';
+      setProgress();
       if (pos >= queue.length) return finish();
       const q = queue[pos++];
-      const ex = ITEMS[q.id];
-      const L = LESSON_OF[q.id];
+      const ex = q.ex, L = ex.lesson;
       body.replaceChildren();
       footer.replaceChildren();
+      footer.classList.remove('has-fb');
       keyHandler = null;
-      if (!q.retry && L.tip && (!S.items[q.id]) && (lesson ? pos === 1 : true)) body.append(h('div', { class: 'tip' }, '💡 ', L.tip));
-      if (!lesson) body.append(h('div', { class: 'ctx muted' }, L.icon + ' ' + L.title));
-      if (q.retry) body.append(h('div', { class: 'ctx retry' }, '↻ Opakovanie'));
+      if (!q.retry && L.tip && !tipShown.has(L.id) && (ex.gen ? !lesson : !S.items[ex.id])) { tipShown.add(L.id); body.append(h('div', { class: 'tip' }, '💡 ', L.tip)); }
+      const tags = [];
+      if (!lesson) tags.push(h('span', {}, L.icon + ' ' + L.title));
+      if (ex.gen) tags.push(h('span', { class: 'tag' }, '♾️ generované'));
+      if (q.retry) tags.push(h('span', { class: 'tag retry' }, '↻ opakovanie'));
+      if (tags.length) body.append(h('div', { class: 'ctx muted' }, ...tags));
+      if (location.hash === '#test') window.__ex = ex; // len pre automatické testy
       const r = RENDER[ex.type](ex, grade => feedback(q, ex, grade));
       body.append(r.el);
       if (r.check) {
-        const btn = h('button', { class: 'btn primary wide', onclick: () => r.check() }, 'Skontrolovať');
-        footer.append(btn);
+        footer.append(h('button', { class: 'btn primary wide', onclick: () => r.check() }, 'Skontrolovať', h('kbd', { class: 'hk' }, ex.type === 'sql' ? 'Ctrl+Enter' : 'Enter')));
         keyHandler = e => { if (e.key === 'Enter' && !e.shiftKey && !(e.target.tagName === 'TEXTAREA' && !e.ctrlKey && !e.metaKey)) { e.preventDefault(); r.check(); } };
       }
       if (r.keys) { const k = keyHandler; keyHandler = e => { r.keys(e); k && k(e); }; }
-      if (r.focus) setTimeout(r.focus, 30);
+      if (r.focus && matchMedia('(hover: hover)').matches) setTimeout(r.focus, 30);
     }
 
     function feedback(q, ex, out) { // out: {grade, correct?: html, note?: html}
       if (!q.retry) {
-        res[out.grade]++; res.xp += record(q.id, out.grade); done++;
-        if (out.grade === 'fail') queue.splice(Math.min(pos + 2, queue.length), 0, { id: q.id, retry: true });
-      } else if (out.grade !== 'fail') { /* opakovanie zvládnuté */ } else {
-        queue.push({ id: q.id, retry: true });
+        res[out.grade]++; res.xp += record(ex, out.grade); done++;
+        if (out.grade === 'fail') queue.splice(Math.min(pos + 2, queue.length), 0, { ex, retry: true });
+      } else if (out.grade === 'fail' && queue.filter(x => x.ex === ex).length < 3) {
+        queue.push({ ex, retry: true });
       }
-      progress.firstChild.style.width = Math.round(done / res.total * 100) + '%';
+      setProgress();
       const ok = out.grade !== 'fail';
-      const msgs = { good: ['Výborne!', 'Správne!', 'Super!', 'Presne tak!'], hard: ['Správne, s pomocou.'], fail: ['Nie celkom.'] }[out.grade];
+      if (!ok && navigator.vibrate) navigator.vibrate(60);
+      const msgs = { good: ['Výborne!', 'Správne!', 'Super!', 'Presne tak!', 'Sehr gut!', 'Perfekt!'], hard: ['Správne, s pomocou.'], fail: ['Nie celkom.', 'Tentoraz nie.'] }[out.grade];
+      footer.classList.add('has-fb');
       footer.replaceChildren(
         h('div', { class: 'fb ' + (ok ? 'ok' : 'bad') },
           h('div', { class: 'fbtitle' }, (ok ? '✓ ' : '✗ ') + msgs[Math.floor(Math.random() * msgs.length)]),
           out.correct ? h('div', { class: 'fbline', html: 'Správne: ' + out.correct }) : null,
           ex.explain ? h('div', { class: 'fbline muted', html: ex.explain }) : null,
           out.note ? h('div', { class: 'fbline', html: out.note }) : null,
-          h('button', { class: 'btn wide ' + (ok ? 'success' : 'danger'), onclick: next }, 'Pokračovať')));
+          !ok && !q.retry ? h('div', { class: 'fbline small muted' }, '↻ Táto úloha sa o chvíľu vráti.') : null,
+          h('button', { class: 'btn wide ' + (ok ? 'success' : 'danger'), onclick: next }, 'Pokračovať', h('kbd', { class: 'hk' }, 'Enter'))));
       keyHandler = e => { if (e.key === 'Enter') { e.preventDefault(); next(); } };
-      footer.querySelector('button').focus({ preventScroll: true });
+      document.activeElement && document.activeElement.blur && document.activeElement.blur();
       footer.scrollIntoView({ block: 'end', behavior: 'smooth' });
     }
 
     function finish() {
       keyHandler = null;
       const pct = Math.round((res.good + res.hard) / res.total * 100);
+      const goal = 50, todayXp = S.days[today()] || 0;
       mount(h('div', { class: 'screen center' },
         h('div', { class: 'card result' },
           h('div', { class: 'big-emoji' }, pct >= 90 ? '🏆' : pct >= 60 ? '💪' : '📚'),
           h('h2', {}, title),
           h('p', { class: 'score' }, pct + ' %'),
           h('p', { class: 'muted' }, `Správne ${res.good} · s pomocou ${res.hard} · chyby ${res.fail}`),
-          h('p', {}, `+${res.xp} XP · 🔥 séria ${S.streak}`),
+          h('p', {}, `+${res.xp} XP · 🔥 séria ${S.streak} ${S.streak === 1 ? 'deň' : S.streak < 5 ? 'dni' : 'dní'}`),
+          h('div', { class: 'goal' }, h('span', { class: 'bar' }, h('span', { style: `width:${Math.min(100, todayXp / goal * 100)}%` })),
+            h('span', { class: 'small muted' }, todayXp >= goal ? `🎯 Denný cieľ ${goal} XP splnený!` : `Denný cieľ: ${todayXp}/${goal} XP`)),
           h('div', { class: 'row' },
-            h('button', { class: 'btn primary', onclick: () => startSession(ids, title, size, lesson) }, 'Ďalšie kolo'),
+            h('button', { class: 'btn primary', onclick: () => startSession(spec) }, 'Ďalšie kolo'),
+            lesson && lesson.gen && spec.mode !== 'gen' ? h('button', { class: 'btn', onclick: () => startSession({ ...spec, mode: 'gen', title: lesson.title + ' ♾️' }) }, '♾️ Generované') : null,
             h('button', { class: 'btn', onclick: home }, 'Domov')))));
     }
     next();
@@ -283,6 +355,7 @@
     if (bank.every((t, i) => t.i === i) && bank.length > 1) bank = [...bank.slice(1), bank[0]];
     const answer = [];
     const ansZone = h('div', { class: 'zone answer' });
+    const caret = h('span', { class: 'caret' });
     const bankZone = h('div', { class: 'zone bank' });
     let answered = false;
 
@@ -323,11 +396,20 @@
         if (!ghost) { ghost = el.cloneNode(true); ghost.classList.add('ghost'); document.body.append(ghost); el.classList.add('dragging'); }
         ghost.style.left = ev.clientX + 'px'; ghost.style.top = ev.clientY + 'px';
         const r = ansZone.getBoundingClientRect();
-        ansZone.classList.toggle('over', ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top - 20 && ev.clientY < r.bottom + 20);
+        const over = ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top - 20 && ev.clientY < r.bottom + 20;
+        ansZone.classList.toggle('over', over);
+        caret.remove();
+        if (over) {
+          const chips = [...ansZone.querySelectorAll('.chip:not(.dragging)')];
+          const i = dropIndex(ev.clientX, ev.clientY);
+          if (i < chips.length) ansZone.insertBefore(caret, chips[i]); else ansZone.append(caret);
+        }
       };
       const up = ev => {
         document.removeEventListener('pointermove', mv); document.removeEventListener('pointerup', up); document.removeEventListener('pointercancel', up);
         ansZone.classList.remove('over');
+        const idx = caret.isConnected ? [...ansZone.querySelectorAll('.chip:not(.dragging), .caret')].indexOf(caret) : null;
+        caret.remove();
         if (!ghost) { // ťuknutie
           if (where === 'bank') move(t, 'bank'); else { answer.splice(answer.indexOf(t), 1); render(); }
           return;
@@ -335,7 +417,7 @@
         ghost.remove();
         const r = ansZone.getBoundingClientRect();
         const inside = ev.clientX > r.left && ev.clientX < r.right && ev.clientY > r.top - 20 && ev.clientY < r.bottom + 20;
-        if (inside) move(t, where, dropIndex(ev.clientX, ev.clientY));
+        if (inside) move(t, where, idx != null && idx >= 0 ? idx : dropIndex(ev.clientX, ev.clientY));
         else if (where === 'answer') { answer.splice(answer.indexOf(t), 1); render(); }
         else render();
       };
@@ -395,6 +477,27 @@
       r.values.length > max ? h('p', { class: 'muted small' }, `… a ďalších ${r.values.length - max} riadkov`) : null);
   }
 
+  // Zalomí vzorové riešenie pred hlavnými klauzulami (mimo OVER(…) a reťazcov).
+  function fmtSql(sql) {
+    const KW = /^(WITH|SELECT|FROM|WHERE|GROUP BY|HAVING|ORDER BY|LEFT JOIN|RIGHT JOIN|INNER JOIN|FULL OUTER JOIN|CROSS JOIN|JOIN|UNION ALL|UNION)\b/i;
+    let out = '', stack = [], q = false;
+    for (let i = 0; i < sql.length; i++) {
+      const ch = sql[i];
+      if (ch === "'") q = !q;
+      if (!q) {
+        if (ch === '(') stack.push(/OVER\s*$/i.test(sql.slice(0, i)) || stack.includes('o') ? 'o' : 'p');
+        if (ch === ')') stack.pop();
+        const m = !stack.includes('o') && /\s/.test(sql[i - 1] || ' ') && sql.slice(i).match(KW);
+        const before = sql.slice(0, i);
+        if (m && i > 0 && !(m[1].toUpperCase() === 'SELECT' && /\(\s*$/.test(before)) && !/\b(LEFT|RIGHT|INNER|OUTER|FULL|CROSS)\s+$/i.test(before)) {
+          out = out.replace(/\s+$/, '') + '\n' + '  '.repeat(stack.length);
+        }
+      }
+      out += ch;
+    }
+    return out.replace(/\(\s*\n\s*/g, '(');
+  }
+
   function schemaBox() {
     return h('details', { class: 'schema' }, h('summary', {}, '📋 Schéma databázy'),
       h('div', { class: 'mono small' }, ...Object.entries(window.SQL_DB.TABLES).map(([t, c]) => h('div', {}, h('b', {}, t), ' (', c, ')'))));
@@ -432,7 +535,7 @@
     const giveUp = h('button', { class: 'btn ghost small', onclick: () => {
       if (answered) return; answered = true; ta.readOnly = true;
       out.replaceChildren(h('p', { class: 'muted' }, 'Očakávaný výsledok:'), resultTable(expected));
-      done({ grade: 'fail', correct: `<pre class="sol">${esc(ex.solution)}</pre>` });
+      done({ grade: 'fail', correct: `<pre class="sol">${esc(fmtSql(ex.solution))}</pre>` });
     } }, 'Ukázať riešenie');
     const hintBtn = ex.hint ? h('button', { class: 'btn ghost small', onclick: e => { e.target.replaceWith(h('span', { class: 'hint' }, '💡 ' + ex.hint)); mismatches = Math.max(mismatches, 1); } }, 'Nápoveda') : null;
     ta.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); e.stopPropagation(); api.check(); } });
@@ -450,10 +553,16 @@
         const c = SqlEngine.compare(r, expected, ex.ordered);
         if (c.ok) {
           answered = true; ta.readOnly = true;
-          done({ grade: mismatches ? 'hard' : 'good', note: `Vzorové riešenie:<pre class="sol">${esc(ex.solution)}</pre>` });
+          done({ grade: mismatches ? 'hard' : 'good', note: `Vzorové riešenie:<pre class="sol">${esc(fmtSql(ex.solution))}</pre>` });
         } else {
           mismatches++;
-          out.prepend(h('div', { class: 'err' }, '✗ ', c.reason, ' Skús to upraviť.'));
+          const cmp = h('button', { class: 'btn ghost small', onclick: () => {
+            mismatches = Math.max(mismatches, 2);
+            cmp.replaceWith(h('div', { class: 'cmp' },
+              h('div', {}, h('p', { class: 'small muted' }, `Tvoj výsledok (${r.values.length} r.)`), resultTable(r, 15)),
+              h('div', {}, h('p', { class: 'small muted' }, `Očakávaný (${expected.values.length} r.)`), resultTable(expected, 15))));
+          } }, '🔍 Porovnať s očakávaným');
+          out.prepend(h('div', { class: 'err' }, '✗ ', c.reason, ' Skús to upraviť.'), cmp);
         }
       },
     };
@@ -502,7 +611,7 @@
 
     const file = h('input', { type: 'file', accept: 'application/json', style: 'display:none', onchange: async e => {
       const f = e.target.files[0]; if (!f) return;
-      try { S = Sync.merge(S, JSON.parse(await f.text())); save(); alert('Pokrok importovaný.'); } catch (err) { alert('Neplatný súbor.'); }
+      try { S = Object.assign({ gen: {}, days: {} }, Sync.merge(S, JSON.parse(await f.text()))); save(); alert('Pokrok importovaný.'); } catch (err) { alert('Neplatný súbor.'); }
     } });
 
     mount(h('div', { class: 'screen' },
@@ -518,7 +627,7 @@
       h('section', { class: 'card' }, h('h3', {}, '⚠️ Reset'),
         h('button', { class: 'btn danger', onclick: () => {
           if (!confirm('Naozaj vymazať celý pokrok v tomto zariadení?')) return;
-          S = { v: 1, items: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: Date.now() };
+          S = { v: 1, items: {}, gen: {}, xp: 0, streak: 0, lastDay: '', days: {}, updated: Date.now() };
           localStorage.setItem(LS, JSON.stringify(S)); home();
         } }, 'Vymazať pokrok'),
         Sync.enabled() ? h('p', { class: 'muted small' }, 'Pozn.: pri ďalšej synchronizácii sa pokrok z Gistu opäť zlúči. Najprv sa odpoj.') : null)));

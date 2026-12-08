@@ -174,3 +174,25 @@ pre.sol { font: 13px/1.4 var(--mono); white-space: pre-wrap; background: var(--c
 .chart .col i { font-style: normal; font-size: .65rem; color: var(--muted); }
 ol.small { padding-left: 20px; }
 .card .text { margin: 8px 0; }
+
+/* Lekcia, generátor, doplnky */
+.inf { margin-left: 6px; font-size: .8rem; opacity: .7; }
+.kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin-bottom: 12px; }
+.kpis > div { display: grid; }
+.kpis b { font-size: 1.35rem; }
+.stack { display: grid; gap: 10px; }
+.stack .btn { flex-direction: column; gap: 0; min-height: 58px; }
+.btn-sub { font-size: .78rem; font-weight: 500; opacity: .8; }
+.hk { font-family: var(--mono); font-size: .68rem; opacity: .6; border: 1px solid currentColor; border-radius: 5px; padding: 0 5px; margin-left: 4px; font-weight: 500; }
+@media (hover: none) { .hk { display: none; } }
+.ctx { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.tag { background: var(--accent-2); color: var(--accent); border-radius: 999px; padding: 0 8px; font-weight: 600; }
+.tag.retry { background: #fef3c7; color: #b45309; }
+@media (prefers-color-scheme: dark) { .tag.retry { background: #3b2f12; color: #fbbf24; } }
+.counter { font-size: .8rem; font-variant-numeric: tabular-nums; min-width: 38px; text-align: right; }
+.goal { display: grid; gap: 4px; margin: 10px auto 4px; max-width: 260px; }
+.caret { width: 3px; align-self: stretch; min-height: 36px; background: var(--accent); border-radius: 2px; }
+.cmp { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 8px; }
+.cmp p { margin: 0 0 4px; }
+@media (max-width: 560px) { .cmp { grid-template-columns: 1fr; } }
+.actions.has-fb { position: static; background: none; }
