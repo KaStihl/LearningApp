@@ -204,3 +204,13 @@ ol.small { padding-left: 20px; }
 .say { margin-top: 2px; justify-self: start; text-align: left; min-height: 34px; height: auto; padding: 4px 10px; }
 .switch { display: flex; gap: 8px; align-items: center; cursor: pointer; }
 .switch input { width: 20px; height: 20px; accent-color: var(--accent); }
+.bar.two { position: relative; }
+.bar.two > span { position: absolute; left: 0; top: 0; bottom: 0; }
+.bar.two > .p { background: #86efac; }
+.bar.two > .m { background: var(--ok); }
+@media (prefers-color-scheme: dark) { .bar.two > .p { background: #166534; } }
+.how { font-size: .88rem; color: var(--muted); background: var(--card); border: 1px dashed var(--line); border-radius: 10px; padding: 8px 12px; margin: 4px 0 10px; }
+.fbline.level { color: var(--muted); }
+.howto { padding: 12px 16px; }
+.howto summary { cursor: pointer; font-weight: 600; }
+.howto ul { margin: 8px 0 0; padding-left: 18px; display: grid; gap: 6px; }
